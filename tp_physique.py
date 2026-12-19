@@ -161,6 +161,20 @@ def _verifier(x, y, dx, dy):
     dx = _en_tableau(dx, len(x))
     dy = _en_tableau(dy, len(x))
 
+    # Erreur fréquente n° 3 : une liste d'incertitudes de la mauvaise longueur.
+    if len(dx) != len(x) or len(dy) != len(x):
+        raise ValueError("Les incertitudes dx et dy doivent être un seul nombre, ou une "
+                         f"liste de {len(x)} valeurs (une par mesure).")
+
+    # Erreur fréquente n° 4 : une valeur impossible (division par zéro, racine
+    # d'un nombre négatif...) donne « inf » ou « nan » ; ou une incertitude négative.
+    for nom, v in (("x", x), ("y", y), ("dx", dx), ("dy", dy)):
+        if not np.all(np.isfinite(v)):
+            raise ValueError(f"{nom} contient une valeur impossible (inf ou nan) : "
+                             "vérifiez vos calculs (division par zéro ?).")
+    if np.any(dx < 0) or np.any(dy < 0):
+        raise ValueError("Une incertitude ne peut pas être négative : utilisez abs() si besoin.")
+
     # On renvoie les quatre listes, prêtes à être utilisées.
     return x, y, dx, dy
 
@@ -176,6 +190,7 @@ def _chiffres(incertitude):
       incertitude 0.0347 -> 1 chiffre significatif  -> 0.03  -> 2 décimales
       incertitude 0.0148 -> commence par 1, 2 chiffres -> 0.015 -> 3 décimales
       incertitude 2.416  -> 1 chiffre significatif  -> 2     -> 0 décimale
+      incertitude 37     -> 1 chiffre significatif  -> 40    -> arrondi à la dizaine (-1)
     """
     # Cas particulier : une incertitude nulle ou négative n'a pas de sens.
     # On choisit alors arbitrairement 3 décimales.
@@ -197,10 +212,10 @@ def _chiffres(incertitude):
     # chiffre est un 1, sinon 1.
     nb = 2 if premier == 1 else 1
 
-    # Nombre de décimales correspondant. max(0, ...) évite un nombre
-    # négatif de décimales (pour une grande incertitude, ex. 25, on
-    # garde 0 décimale).
-    return max(0, -(exposant - nb + 1))
+    # Nombre de décimales correspondant. Il peut être NÉGATIF pour une grande
+    # incertitude : -1 veut dire « arrondir à la dizaine » (37 -> 40),
+    # -2 « à la centaine », etc.
+    return -(exposant - nb + 1)
 
 
 # ----------------------------------------------------------------------
@@ -672,11 +687,15 @@ def droites_extremes(x, y, dx, dy, premier=1, dernier=None, ordonnee=False):
 
     CE QUE FAIT LA FONCTION
         Elle choisit DEUX rectangles d'incertitude (par défaut le 1er
-        et le dernier) et relie leurs coins opposés :
-          - pente MAX (tirets verts) : du coin bas-droit du 1er
-            rectangle choisi au coin haut-gauche du 2e ;
-          - pente MIN (tirets orange) : du coin haut-gauche du 1er
-            rectangle choisi au coin bas-droit du 2e.
+        et le dernier) et relie leurs coins opposés. Elle essaie les
+        quatre façons de relier un coin du rectangle de gauche au coin
+        opposé du rectangle de droite, et garde :
+          - la droite de pente MAX (tirets verts) ;
+          - la droite de pente MIN (tirets orange).
+        Pour une pente positive, la pente max va du coin bas-droit du
+        rectangle de gauche au coin haut-gauche du rectangle de droite.
+        Cela marche aussi pour une pente négative (TP 4, partie C) et
+        quand les x diminuent (x = 1/V au TP 9).
         Ce sont la droite la plus « penchée » et la moins « penchée »
         qui restent compatibles avec les mesures. On en déduit :
             p  = (p_max + p_min) / 2     (pente retenue)
@@ -872,24 +891,35 @@ def _dessiner_extremes(x, y, dx, dy, premier, dernier):
     # on retire donc 1 pour obtenir les positions dans les listes.
     i, j = premier - 1, dernier - 1
 
-    # --- Droite de pente MAXIMALE ---
-    # Point A : coin en BAS à DROITE du premier rectangle (x + dx, y − dy)
-    xa, ya = x[i] + dx[i], y[i] - dy[i]
-    # Point B : coin en HAUT à GAUCHE du dernier rectangle (x − dx, y + dy)
-    xb, yb = x[j] - dx[j], y[j] + dy[j]
-    # Pente de la droite (AB) : variation de y divisée par variation de x.
-    p_max = (yb - ya) / (xb - xa)
-    # Ordonnée à l'origine : la droite passe par A, donc ya = p_max·xa + b_max.
-    b_max = ya - p_max * xa
+    # On travaille toujours de GAUCHE à DROITE : si le rectangle « premier »
+    # est à droite du rectangle « dernier » (par exemple x = 1/V, qui diminue
+    # quand V augmente, au TP 9), on échange les deux rectangles.
+    if x[j] < x[i]:
+        i, j = j, i
+    if x[j] - dx[j] <= x[i] + dx[i]:
+        raise ValueError(f"Les rectangles n° {premier} et n° {dernier} se chevauchent "
+                         "horizontalement : choisissez deux rectangles plus éloignés.")
 
-    # --- Droite de pente MINIMALE ---
-    # Point C : coin en HAUT à GAUCHE du premier rectangle (x − dx, y + dy)
-    xc, yc = x[i] - dx[i], y[i] + dy[i]
-    # Point D : coin en BAS à DROITE du dernier rectangle (x + dx, y − dy)
-    xd, yd = x[j] + dx[j], y[j] - dy[j]
-    # Pente et ordonnée à l'origine de la droite (CD).
-    p_min = (yd - yc) / (xd - xc)
-    b_min = yc - p_min * xc
+    # --- Les quatre droites possibles ---
+    # Une droite extrême relie un coin du rectangle de GAUCHE à un coin du
+    # rectangle de DROITE. On essaie les quatre combinaisons :
+    #   - partir du coin haut ou bas du rectangle de gauche (sy = -1 ou +1)
+    #     et arriver au coin opposé (bas ou haut) du rectangle de droite ;
+    #   - partir du coin droit ou gauche du rectangle de gauche (sx = -1 ou +1)
+    #     et arriver au coin opposé (gauche ou droit) du rectangle de droite.
+    # On garde la droite la plus « montante » (pente max) et la plus
+    # « descendante » (pente min). Cela marche que la pente soit positive
+    # (cas habituel) ou négative (TP 4, partie C : la pile).
+    droites = []
+    for sy in (-1, 1):
+        for sx in (-1, 1):
+            xa, ya = x[i] - sx * dx[i], y[i] - sy * dy[i]   # coin de départ (gauche)
+            xb, yb = x[j] + sx * dx[j], y[j] + sy * dy[j]   # coin d'arrivée (droite)
+            p = (yb - ya) / (xb - xa)        # pente : variation de y / variation de x
+            b = ya - p * xa                  # ordonnée à l'origine : la droite passe par A
+            droites.append((p, b))
+    p_max, b_max = max(droites)              # la plus grande pente
+    p_min, b_min = min(droites)              # la plus petite pente
 
     # Tracé des deux droites en tirets, sur la même plage que la droite
     # moyenne : depuis x = 0 jusqu'à la plus grande mesure + 5 %.
@@ -987,8 +1017,14 @@ def resultat(nom, valeur, incertitude, unite=""):
 
     # Écriture de la valeur et de l'incertitude avec d décimales.
     # :.{d}f signifie « écrire avec d chiffres après la virgule ».
-    v = f"{valeur:.{d}f}"
-    u = f"{abs(incertitude):.{d}f}"
+    if d >= 0:
+        v = f"{valeur:.{d}f}"
+        u = f"{abs(incertitude):.{d}f}"
+    else:
+        # Grande incertitude (ex. 37) : on arrondit à la dizaine, à la
+        # centaine... round(897.4, -1) donne 900 et round(37, -1) donne 40.
+        v = f"{round(valeur, d):.0f}"
+        u = f"{round(abs(incertitude), d):.0f}"
 
     # Assemblage du texte final, par exemple « R = (99 ± 2) Ω ».
     # .strip() retire l'espace en trop à la fin s'il n'y a pas d'unité.
